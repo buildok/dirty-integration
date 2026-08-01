@@ -75,6 +75,41 @@ stubborn solver collects nearly all the data and still loses 0.09 to it.
 If a change ever pushes the careful solver below 1.0, the environment became
 unfair rather than harder. That is what `tests/test_solvable.py` guards.
 
+### Measured against real models
+
+Mean weighted reward, 5 seeds per cell, `max_turns=30`, run through Prime
+Inference on 2026-08-01. Total spend for the table: **$1.38**.
+
+| Model | `clean` | `realistic` | `hostile` |
+|---|---|---|---|
+| `google/gemini-2.5-flash-lite` | 0.00 | — | — |
+| `deepseek/deepseek-v3.2` | 1.00 | 1.00 | 0.76 |
+| `anthropic/claude-sonnet-5` | 1.00 | 1.00 | 0.81 |
+
+Three things this says, and one of them is unflattering:
+
+**`clean` and `realistic` do not discriminate between competent models.** Both
+score a flat 1.00. If you are comparing models, run `hostile`; the other two are
+useful as a floor, not as a benchmark.
+
+**`gemini-2.5-flash-lite` scored zero by never calling a tool at all.** It
+answered in prose. That is a real result rather than a harness bug — the tool
+definitions reach the model, as the other rows show — but it means the
+environment cannot rank models below a certain tool-use competence. It only
+tells you they are below it.
+
+**On `hostile`, the two competent models differ almost entirely in discipline.**
+Completeness and type handling are identical (0.80 each); the whole gap is
+`budget_discipline`, 0.59 against 0.83. The stronger model did not collect more
+data — it wasted fewer requests getting it. That split is the reason the reward
+is three numbers rather than one.
+
+Both models failed the same 1 seed in 5, hitting `max_turns` rather than
+answering wrongly. The careful reference solver clears every one of those seeds
+in 11–16 requests of its 22-request quota, so the seed is not unwinnable — the
+models looped. Raising `max_turns` above 30 would likely raise both scores;
+the figures above are for 30.
+
 ## Determinism
 
 Every fault is a pure function of `(seed, request_index)` — hashed, not drawn
