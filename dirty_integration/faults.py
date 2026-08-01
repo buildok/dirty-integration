@@ -9,7 +9,7 @@ The faults are the ones that actually cost time in production integrations,
 not the ones that are easy to simulate:
 
     pagination     the cursor repeats a page, and `total` disagrees with reality
-    rate_limit     429 with no Retry-After header, so backoff has to be guessed
+    budget_multiplier quota per episode; once spent, every call is a 429
     type_drift     the same field arrives as str on some pages and int on others
     timeout        the connection dies mid-request, with no response at all
 
@@ -44,8 +44,12 @@ class FaultProfile:
     cursor_repeat_rate: float = 0.0
     #: probability that an integer field arrives as a string instead
     type_drift_rate: float = 0.0
-    #: requests allowed before 429; None disables the limit entirely
-    rate_limit: int | None = None
+    #: request quota per episode, as a multiple of the pages actually needed.
+    #: A multiplier rather than a fixed number on purpose: a hard 22 silently
+    #: becomes an impossible task the moment someone doubles num_records.
+    #: It is a quota, not a sliding window — it never resets, so retries are
+    #: paid for out of the same pocket as progress. None disables it.
+    budget_multiplier: float | None = None
     #: `total` in the response is inflated by this many records
     total_inflation: int = 0
 
@@ -61,7 +65,7 @@ class FaultProfile:
             timeout_rate=0.12,
             cursor_repeat_rate=0.15,
             type_drift_rate=0.25,
-            rate_limit=20,
+            budget_multiplier=2.0,
             total_inflation=3,
         )
 
@@ -72,7 +76,7 @@ class FaultProfile:
             timeout_rate=0.25,
             cursor_repeat_rate=0.3,
             type_drift_rate=0.5,
-            rate_limit=10,
+            budget_multiplier=2.2,
             total_inflation=7,
         )
 
@@ -83,9 +87,11 @@ class FaultState:
 
     seed: int
     profile: FaultProfile
+    #: pages the agent must fetch at minimum; the quota is scaled from this
+    pages_required: int = 1
     requests: int = 0
     timeouts: int = 0
-    rate_limited: int = 0
+    budget_exceeded: int = 0
     #: cursors already served, so a repeat can be detected in tests
     served_cursors: list[str] = field(default_factory=list)
 
@@ -100,6 +106,11 @@ class FaultState:
         rate = self.profile.type_drift_rate
         return _draw(self.seed, record_index, "drift") < rate
 
-    def over_limit(self) -> bool:
-        limit = self.profile.rate_limit
-        return limit is not None and self.requests > limit
+    @property
+    def quota(self) -> int | None:
+        mult = self.profile.budget_multiplier
+        return None if mult is None else int(self.pages_required * mult)
+
+    def over_budget(self) -> bool:
+        quota = self.quota
+        return quota is not None and self.requests > quota

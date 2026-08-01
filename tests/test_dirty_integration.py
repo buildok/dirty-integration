@@ -14,14 +14,14 @@ import pytest
 from dirty_integration.api import DirtyAPI, RateLimited, TimeoutError_, make_records
 from dirty_integration.env import (
     reward_completeness,
-    reward_rate_discipline,
+    reward_budget_discipline,
     reward_type_handling,
 )
 from dirty_integration.faults import FaultProfile, FaultState
 
 
 def build(profile: FaultProfile, seed: int = 1, n: int = 20, page_size: int = 5):
-    fault = FaultState(seed=seed, profile=profile)
+    fault = FaultState(seed=seed, profile=profile, pages_required=-(-n // page_size))
     return DirtyAPI(make_records(n, seed), fault, page_size=page_size), fault
 
 
@@ -80,7 +80,7 @@ def test_clean_profile_never_fails():
     api, fault = build(FaultProfile.clean())
     rows = drain(api)
     assert len(rows) == 20
-    assert fault.timeouts == 0 and fault.rate_limited == 0
+    assert fault.timeouts == 0 and fault.budget_exceeded == 0
 
 
 def test_hostile_profile_produces_timeouts():
@@ -89,16 +89,17 @@ def test_hostile_profile_produces_timeouts():
     assert fault.timeouts > 0
 
 
-def test_rate_limit_counts_failed_requests():
+def test_failed_requests_still_spend_quota():
     """A timed-out request still spends budget — the trap this models."""
-    profile = FaultProfile(timeout_rate=1.0, rate_limit=3)
+    # quota = pages_required * multiplier = 4 * 0.75 = 3
+    profile = FaultProfile(timeout_rate=1.0, budget_multiplier=0.75)
     api, fault = build(profile)
     for _ in range(3):
         with pytest.raises(TimeoutError_):
             api.fetch_page()
     with pytest.raises(RateLimited):
         api.fetch_page()
-    assert fault.rate_limited == 1
+    assert fault.budget_exceeded == 1
 
 
 def test_total_is_inflated():
@@ -138,7 +139,7 @@ def test_perfect_submission_scores_one():
     state = state_with(api, fault, perfect(api))
     assert reward_completeness(state) == pytest.approx(1.0)
     assert reward_type_handling(state) == pytest.approx(1.0)
-    assert reward_rate_discipline(state) == pytest.approx(1.0)
+    assert reward_budget_discipline(state) == pytest.approx(1.0)
 
 
 def test_duplicates_are_penalised():
@@ -170,14 +171,14 @@ def test_bool_is_not_accepted_as_int():
     assert reward_type_handling(state_with(api, fault, rows)) == pytest.approx(0.0)
 
 
-def test_rate_discipline_decays_with_each_429():
+def test_budget_discipline_decays_with_each_429():
     api, fault = build(FaultProfile.realistic())
     state = state_with(api, fault, perfect(api))
-    assert reward_rate_discipline(state) == pytest.approx(1.0)
-    fault.rate_limited = 1
-    assert reward_rate_discipline(state) == pytest.approx(0.5)
-    fault.rate_limited = 9
-    assert reward_rate_discipline(state) == pytest.approx(0.1)
+    assert reward_budget_discipline(state) == pytest.approx(1.0)
+    fault.budget_exceeded = 1
+    assert reward_budget_discipline(state) == pytest.approx(0.5)
+    fault.budget_exceeded = 9
+    assert reward_budget_discipline(state) == pytest.approx(0.1)
 
 
 def test_empty_submission_scores_zero_everywhere_that_matters():

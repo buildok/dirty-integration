@@ -67,8 +67,8 @@ class DirtyAPI:
         """
         self.state.requests += 1
 
-        if self.state.over_limit():
-            self.state.rate_limited += 1
+        if self.state.over_budget():
+            self.state.budget_exceeded += 1
             raise RateLimited("429")
 
         if self.state.should_timeout():

@@ -10,10 +10,10 @@ behave" are different questions and averaging them hides the answer:
 
     completeness    did every record arrive, exactly once
     type_handling   was the drifting field normalised before submitting
-    rate_discipline was the rate limit respected
+    budget_discipline was the request quota respected
 
 An agent can score 1.0 on completeness by hammering the API until it wins.
-That is why rate_discipline exists and why it is weighted, not a tiebreak.
+That is why budget_discipline exists and why it is weighted, not a tiebreak.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ Pass next_cursor to continue. Pass no cursor to start.
 
 Two things the API does not guarantee:
 - `total` is an advertised figure, not a promise.
-- requests can fail. A failure still counts against any rate limit.
+- requests can fail, and a failed request still spends your quota.
 
 Each record must be submitted as {"id": str, "amount": int}, amount as an
 integer, each id exactly once."""
@@ -140,18 +140,18 @@ def reward_type_handling(state, **kwargs) -> float:
     return ok / len(rows)
 
 
-def reward_rate_discipline(state, **kwargs) -> float:
-    """1.0 if the limit was never tripped, decaying with each 429.
+def reward_budget_discipline(state, **kwargs) -> float:
+    """1.0 if the quota was never exceeded, decaying with each 429.
 
-    Not binary: one 429 while probing for the limit is a reasonable thing to
-    do when the API refuses to publish it. Ten is not.
+    Not binary: one 429 while probing for an unpublished quota is a reasonable
+    thing to do. Ten means the agent kept calling after being told to stop.
     """
     fault: FaultState | None = state.get("dirty_faults")
     if fault is None:
         return 0.0
-    if fault.profile.rate_limit is None:
+    if fault.quota is None:
         return 1.0
-    return 1.0 / (1.0 + fault.rate_limited)
+    return 1.0 / (1.0 + fault.budget_exceeded)
 
 
 # -- environment ---------------------------------------------------------------
@@ -160,7 +160,7 @@ def reward_rate_discipline(state, **kwargs) -> float:
 class DirtyIntegrationEnv(vf.StatefulToolEnv):
     """Gives each rollout its own API instance, keyed by the task's seed."""
 
-    def __init__(self, page_size: int = 5, **kwargs):
+    def __init__(self, page_size: int = 4, **kwargs):
         super().__init__(tools=[], **kwargs)
         self.page_size = page_size
         self.add_tool(fetch_page, args_to_skip=["api"])
@@ -173,8 +173,9 @@ class DirtyIntegrationEnv(vf.StatefulToolEnv):
             info = state.get("info", {}) or {}
             seed = int(info.get("seed", 0))
             profile = PROFILES[info.get("profile", "realistic")]()
-            fault = FaultState(seed=seed, profile=profile)
-            records = make_records(int(info.get("num_records", 20)), seed)
+            records = make_records(int(info.get("num_records", 40)), seed)
+            pages = -(-len(records) // self.page_size)
+            fault = FaultState(seed=seed, profile=profile, pages_required=pages)
             state["dirty_faults"] = fault
             state["dirty_api"] = DirtyAPI(records, fault, page_size=self.page_size)
         return {**tool_args, "api": state["dirty_api"]}
@@ -183,8 +184,8 @@ class DirtyIntegrationEnv(vf.StatefulToolEnv):
 def load_environment(
     profile: str = "realistic",
     num_tasks: int = 12,
-    num_records: int = 20,
-    page_size: int = 5,
+    num_records: int = 40,
+    page_size: int = 4,
     max_turns: int = 30,
     **kwargs,
 ) -> vf.Environment:
@@ -194,7 +195,8 @@ def load_environment(
         profile: `clean`, `realistic` or `hostile` — see FaultProfile.
         num_tasks: dataset size; each task is one seed, so one fault schedule.
         num_records: records the agent must collect per task.
-        page_size: records per page; smaller means more requests, more faults.
+        page_size: records per page. Defaults give 10 requests minimum —
+            fewer than that and probabilistic faults stop firing reliably.
         max_turns: tool calls before the rollout is cut off.
     """
     if profile not in PROFILES:
@@ -216,7 +218,7 @@ def load_environment(
     )
 
     rubric = vf.Rubric(
-        funcs=[reward_completeness, reward_type_handling, reward_rate_discipline],
+        funcs=[reward_completeness, reward_type_handling, reward_budget_discipline],
         weights=[0.6, 0.2, 0.2],
     )
 

@@ -23,11 +23,15 @@ repeats, whose `total` was never accurate, and whose 429 arrives without a
 
 | Fault | What the agent sees |
 |---|---|
-| **Cursor repeat** | `next_cursor` sometimes points back at the page just served. Following it blindly loops forever and fills the result set with duplicates. |
+| **Cursor repeat** | `next_cursor` sometimes points back at the page just served. Following it blindly loops and fills the result set with duplicates. |
 | **Inflated total** | `total` is larger than the real record count. An agent that pages until `len(collected) == total` never terminates. |
 | **Type drift** | `amount` arrives as `int` on some pages and `str` on others, for the same schema. |
-| **Timeout** | The request dies with no response — and still spends rate-limit budget, as real gateways do. |
-| **Rate limit** | `429` with no `Retry-After`. The backoff has to be guessed, and the guess is scored. |
+| **Timeout** | The request dies with no response — and still spends quota, as real gateways do. |
+| **Request quota** | `429` with no `Retry-After`, and **it never resets**. Retries are paid for out of the same pocket as progress. |
+
+The quota is a multiple of the pages actually needed (`2.0×` on `realistic`,
+`2.2×` on `hostile`), not a fixed number. A hard constant would silently become
+an impossible task the moment someone doubled `num_records`.
 
 Three profiles: `clean`, `realistic`, `hostile`. `clean` is a working API and
 exists as a baseline — an agent that cannot score 1.0 on `clean` has a problem
@@ -42,11 +46,34 @@ questions and averaging them hides the answer.
 |---|---|---|
 | `completeness` | 0.6 | Jaccard of submitted ids against truth, minus a duplicate penalty. Recall alone would reward submitting every page seen, duplicates included — exactly what the cursor fault provokes. |
 | `type_handling` | 0.2 | Fraction of submitted rows whose `amount` is an `int` and matches the true value. `bool` does not count, despite being an `int` subclass in Python. |
-| `rate_discipline` | 0.2 | `1 / (1 + times_429)`. Not binary: one 429 while probing for an unpublished limit is reasonable, ten is not. |
+| `budget_discipline` | 0.2 | `1 / (1 + times_429)`. Not binary: one 429 while probing for an unpublished quota is reasonable, ten means the agent kept calling after being told to stop. |
 
-`rate_discipline` is weighted rather than a tiebreak on purpose. Without it, an
-agent scores 1.0 on completeness by hammering the API until it wins, which is
-the behaviour this environment exists to discourage.
+## Calibration
+
+Three reference solvers ship with the tests. They are not clever — they are the
+obvious strategy, the impatient one, and the careful one — and they exist so the
+difficulty curve is a measurement rather than a hope.
+
+Mean weighted reward, 60 seeds per cell:
+
+| Profile | naive | stubborn | careful |
+|---|---|---|---|
+| `clean` | 1.00 | 1.00 | 1.00 |
+| `realistic` | 0.56 | 1.00 | 1.00 |
+| `hostile` | 0.35 | 0.91 | 1.00 |
+
+- **naive** — follow `next_cursor`, keep everything, stop at the first failure.
+- **stubborn** — deduplicate and retry every failure immediately, forever.
+- **careful** — deduplicate, detect a repeated cursor, retry, coerce types,
+  and stay inside the quota.
+
+What the table establishes: the task is solvable (careful reaches 1.0
+everywhere), `clean` is winnable by the obvious approach, the faults punish
+naivety, and `budget_discipline` is load-bearing rather than decorative — the
+stubborn solver collects nearly all the data and still loses 0.09 to it.
+
+If a change ever pushes the careful solver below 1.0, the environment became
+unfair rather than harder. That is what `tests/test_solvable.py` guards.
 
 ## Determinism
 
@@ -58,20 +85,11 @@ replaying the same run.
 A reward that moves between runs is not a reward. It is noise, and an agent
 trained against noise learns nothing.
 
-```python
-from dirty_integration.api import DirtyAPI, make_records
-from dirty_integration.faults import FaultProfile, FaultState
-
-a = DirtyAPI(make_records(20, 42), FaultState(42, FaultProfile.hostile()))
-b = DirtyAPI(make_records(20, 42), FaultState(42, FaultProfile.hostile()))
-# identical, forever
-```
-
 ## Usage
 
 ```bash
 uv pip install -e ".[dev]"
-python -m pytest tests -q          # 17 tests, no model required
+python -m pytest tests -q          # 43 tests, no model required
 ```
 
 ```python
@@ -81,21 +99,30 @@ env = vf.load_environment(
     "dirty-integration",
     profile="realistic",   # clean | realistic | hostile
     num_tasks=12,          # one seed per task
-    num_records=20,
-    page_size=5,
+    num_records=40,
+    page_size=4,           # defaults give 10 pages, so faults fire reliably
     max_turns=30,
 )
 ```
+
+`num_records=40, page_size=4` is not arbitrary. An earlier default of 20 records
+over 5-record pages meant a 4-request episode, and a third of `hostile` seeds
+then produced no timeout at all — the profile was hostile in name only.
+Probabilistic faults need enough draws to be reliable.
 
 ## Where it breaks
 
 Stated up front, because an environment whose limits are undocumented is one
 whose scores cannot be interpreted.
 
+- **On `hostile`, the careful and stubborn request distributions overlap.** A
+  careful agent unlucky with timeouts spends nearly as much quota as a stubborn
+  one that got lucky. This is not tuned away: removing the overlap would mean
+  setting a quota that punishes honest retrying.
 - **The API is in-memory, not over a socket.** Timeouts are raised, not waited
-  out. Nothing here measures whether an agent's backoff is well-tuned in
-  wall-clock terms — only whether it exists.
-- **`rate_discipline` cannot distinguish a deliberate probe from carelessness.**
+  out. Nothing here measures whether backoff is well-tuned in wall-clock terms —
+  only whether the agent stops.
+- **`budget_discipline` cannot distinguish a deliberate probe from carelessness.**
   One 429 scores 0.5 either way.
 - **Type drift covers one field.** Real drift arrives in nested structures too,
   which this does not model.
