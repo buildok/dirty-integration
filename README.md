@@ -4,6 +4,8 @@ An RL environment for [verifiers](https://github.com/PrimeIntellect-ai/verifiers
 The agent has to collect every record from a paginated third-party API. The API
 misbehaves in the four ways real ones do, and none of them announce themselves.
 
+Source: [github.com/buildok/dirty-integration](https://github.com/buildok/dirty-integration)
+
 ## Why this one
 
 Existing agent benchmarks for business workflows — [AutomationBench](https://app.primeintellect.ai/dashboard/environments/zapier/automationbench)
